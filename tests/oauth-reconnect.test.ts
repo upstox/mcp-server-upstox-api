@@ -204,6 +204,61 @@ describe('OAuth reconnect behaviour (CE-998)', () => {
     expect(res.status).toBe(200);
   });
 
+  it('answers a malformed /callback with 400 instead of crashing', async () => {
+    mockUpstox();
+    const worker = await loadWorker();
+    const call = (req: Request) => worker.fetch(req, env, executionContext());
+
+    expect((await call(new Request(`${ORIGIN}/callback?code=abc`))).status).toBe(400);
+    expect((await call(new Request(`${ORIGIN}/callback?code=abc&state=not-base64!`))).status).toBe(400);
+    expect((await call(new Request(`${ORIGIN}/callback`))).status).toBe(400);
+    expect((await call(new Request(`${ORIGIN}/callback?error=access_denied&state=x`))).status).toBe(400);
+  });
+
+  it('serves a repeated /callback for the same Upstox code from the first result', async () => {
+    const fetchMock = mockUpstox();
+    const worker = await loadWorker();
+    const call = (req: Request) => worker.fetch(req, env, executionContext());
+
+    const registration = await call(new Request(`${ORIGIN}/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: [CLIENT_REDIRECT], token_endpoint_auth_method: 'none' }),
+    }));
+    const { client_id: clientId } = (await registration.json()) as { client_id: string };
+    const authorizeUrl = new URL(`${ORIGIN}/authorize`);
+    authorizeUrl.search = new URLSearchParams({
+      response_type: 'code', client_id: clientId, redirect_uri: CLIENT_REDIRECT, state: 's',
+      code_challenge: pkce().challenge, code_challenge_method: 'S256',
+    }).toString();
+    const toUpstox = await call(new Request(authorizeUrl));
+    const upstoxState = new URL(toUpstox.headers.get('location')!).searchParams.get('state')!;
+
+    const callbackUrl = `${ORIGIN}/callback?code=upstox-code&state=${encodeURIComponent(upstoxState)}`;
+    const first = await call(new Request(callbackUrl));
+    const second = await call(new Request(callbackUrl));
+
+    expect(first.status).toBe(302);
+    expect(second.status).toBe(302);
+    expect(second.headers.get('location')).toBe(first.headers.get('location'));
+    expect(fetchMock.mock.calls.filter(([u]) => String(u) === UPSTOX_TOKEN_URL)).toHaveLength(1);
+  });
+
+  it('shows the Upstox reason with a 400 when the code exchange is rejected', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(
+      JSON.stringify({ status: 'error', errors: [{ errorCode: 'UDAPI100058', message: 'No segments for these users are active.' }] }),
+      { status: 401, headers: { 'Content-Type': 'application/json' } },
+    )));
+    const worker = await loadWorker();
+    const call = (req: Request) => worker.fetch(req, env, executionContext());
+    const state = btoa(JSON.stringify({ clientId: 'c', clientSessionId: 's', redirectUri: CLIENT_REDIRECT, scope: [] }));
+
+    const res = await call(new Request(`${ORIGIN}/callback?code=used&state=${encodeURIComponent(state)}`));
+
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain('No segments for these users are active.');
+  }, 10_000);
+
   it('rejects an unregistered redirect_uri on /authorize with 400 instead of crashing', async () => {
     mockUpstox();
     const worker = await loadWorker();

@@ -170,8 +170,16 @@ export async function fetchUpstreamAuthToken({
 		method: "POST",
 	});
 	if (!resp.ok) {
-		console.log(await resp.text());
-		return [null, new Response("Failed to fetch access token", { status: 500 })];
+		const text = await resp.text();
+		console.log(text);
+		let message = "";
+		try {
+			message = (JSON.parse(text) as { errors?: { message?: string }[] }).errors?.[0]?.message ?? "";
+		} catch {}
+		// A 4xx here is about the code or the account (reused code, inactive segments), not our server.
+		const status = resp.status >= 400 && resp.status < 500 ? 400 : 502;
+		const detail = message ? `Upstox sign-in failed: ${message}` : "Upstox sign-in failed.";
+		return [null, new Response(`${detail} Please try connecting again.`, { status })];
 	}
 	const body = await resp.json() as { access_token?: string };
 	if (!body.access_token) {

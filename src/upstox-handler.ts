@@ -69,24 +69,89 @@ app.get("/authorize", async (c) => {
     });
 });
 
+const CALLBACK_RESULT_TTL_SECONDS = 300;
+
+async function callbackResultKey(code: string): Promise<string> {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(code));
+    const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    return `callback:${hex}`;
+}
+
+function parseState(raw: string | undefined): (AuthRequest & { clientSessionId?: string }) | null {
+    if (!raw) return null;
+    try {
+        const parsed = JSON.parse(atob(raw));
+        return parsed && typeof parsed === "object" ? parsed : null;
+    } catch {
+        return null;
+    }
+}
+
 app.get("/callback", async (c) => {
-    const stateData = JSON.parse(atob(c.req.query("state") as string));
+    const upstreamError = c.req.query("error");
+    if (upstreamError) {
+        return c.text(`Upstox sign-in was not completed: ${c.req.query("error_description") || upstreamError}`, 400);
+    }
+
+    const stateData = parseState(c.req.query("state"));
+    const code = c.req.query("code");
+    if (!stateData || !code) {
+        return c.text("Invalid sign-in callback. Please start connecting again from your client.", 400);
+    }
     const oauthReqInfo = stateData as AuthRequest;
     const clientSessionId = stateData.clientSessionId;
-    
+
     if (!oauthReqInfo.clientId || !clientSessionId) {
 		return c.text("Invalid state or missing session ID", 400);
 	}
 
+    // The browser can load this URL twice for one sign-in (a duplicate navigation or a reload).
+    // An Upstox code is single use, so the repeat must get the first result instead of an error.
+    const resultKey = await callbackResultKey(code);
+    const cached = await c.env.OAUTH_KV.get(resultKey);
+    if (cached) {
+        return Response.redirect(cached, 302);
+    }
+
+    const work = completeCallback(c.env, c.req.raw.url, code, oauthReqInfo, clientSessionId, resultKey);
+    // Finish the sign-in even if the browser abandons this request for a duplicate one.
+    try {
+        c.executionCtx.waitUntil(work);
+    } catch {}
+    const outcome = await work;
+
+    if (outcome.error) {
+        // A concurrent duplicate may have used the code first; give it a moment to store its result.
+        for (let attempt = 0; attempt < 3; attempt++) {
+            await new Promise((resolve) => setTimeout(resolve, 500));
+            const late = await c.env.OAUTH_KV.get(resultKey);
+            if (late) return Response.redirect(late, 302);
+        }
+        return outcome.error;
+    }
+    if (outcome.redirectTo) {
+        return Response.redirect(outcome.redirectTo, 302);
+    }
+    return c.text(`Authorization completed for session: ${clientSessionId}`, 200);
+});
+
+async function completeCallback(
+    bindings: Env & { OAUTH_PROVIDER: OAuthHelpers },
+    requestUrl: string,
+    code: string,
+    oauthReqInfo: AuthRequest,
+    clientSessionId: string,
+    resultKey: string,
+): Promise<{ redirectTo?: string; error?: Response }> {
     const [tokenDataStr, error] = await fetchUpstreamAuthToken({
         client_id: env.UPSTOX_CLIENT_ID,
         client_secret: env.UPSTOX_CLIENT_SECRET,
-        code: c.req.query("code") as string,
-        redirect_uri: new URL("/callback", c.req.raw.url).href,
+        code,
+        redirect_uri: new URL("/callback", requestUrl).href,
         upstream_url: "https://api.upstox.com/v2/login/authorization/token",
     });
 
-    if (error) return error;
+    if (error) return { error };
 
     // Parse the token response which includes user profile data
     const userData = JSON.parse(tokenDataStr!);
@@ -101,26 +166,26 @@ app.get("/callback", async (c) => {
         clientId: oauthReqInfo.clientId
     };
 
-    await c.env.OAUTH_KV.put(
-        `session:${clientSessionId}`, 
-        JSON.stringify(sessionData), {expirationTtl: getTTLUntil330AMIST()}
-    );
-    // Complete OAuth authorization with the client's session ID
-    const { redirectTo } = await c.env.OAUTH_PROVIDER.completeAuthorization({
-        props: {
-            sessionId: clientSessionId
-        },
-        request: oauthReqInfo,
-        userId: userData.user_id || "",
-        metadata: {},
-        scope: oauthReqInfo.scope,
-    });
+    const [, { redirectTo }] = await Promise.all([
+        bindings.OAUTH_KV.put(
+            `session:${clientSessionId}`,
+            JSON.stringify(sessionData), {expirationTtl: getTTLUntil330AMIST()}
+        ),
+        bindings.OAUTH_PROVIDER.completeAuthorization({
+            props: {
+                sessionId: clientSessionId
+            },
+            request: oauthReqInfo,
+            userId: userData.user_id || "",
+            metadata: {},
+            scope: oauthReqInfo.scope,
+        }),
+    ]);
 
     if (redirectTo) {
-        return Response.redirect(redirectTo, 302);
+        await bindings.OAUTH_KV.put(resultKey, redirectTo, { expirationTtl: CALLBACK_RESULT_TTL_SECONDS });
     }
-
-    return c.text(`Authorization completed for session: ${clientSessionId}`, 200);
-});
+    return { redirectTo };
+}
 
 export default app;
