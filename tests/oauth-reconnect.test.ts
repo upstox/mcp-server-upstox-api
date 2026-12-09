@@ -116,6 +116,30 @@ async function connect(worker: any, env: any) {
   return { clientId, tokens, call };
 }
 
+/** Registers a client and runs /authorize, returning the state Upstox would send back to /callback. */
+async function startSignIn(call: (req: Request) => Promise<Response>) {
+  const registration = await call(new Request(`${ORIGIN}/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ redirect_uris: [CLIENT_REDIRECT], token_endpoint_auth_method: 'none' }),
+  }));
+  const { client_id: clientId } = (await registration.json()) as { client_id: string };
+  const authorizeUrl = new URL(`${ORIGIN}/authorize`);
+  authorizeUrl.search = new URLSearchParams({
+    response_type: 'code', client_id: clientId, redirect_uri: CLIENT_REDIRECT, state: 's',
+    code_challenge: pkce().challenge, code_challenge_method: 'S256',
+  }).toString();
+  const toUpstox = await call(new Request(authorizeUrl));
+  return new URL(toUpstox.headers.get('location')!).searchParams.get('state')!;
+}
+
+const refreshRequest = (clientId: string, refreshToken: string) =>
+  new Request(`${ORIGIN}/token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refreshToken, client_id: clientId }).toString(),
+  });
+
 const mcpRequest = (accessToken: string, body: unknown) =>
   new Request(`${ORIGIN}/mcp`, {
     method: 'POST',
@@ -159,9 +183,12 @@ describe('OAuth reconnect behaviour (CE-998)', () => {
   });
 
   it('answers /mcp with 401 invalid_token and revokes the grant once the Upstox session is gone', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(ist('2026-12-08', '10:00:00'));
     mockUpstox();
     const worker = await loadWorker();
     const { clientId, tokens, call } = await connect(worker, env);
+    vi.setSystemTime(ist('2026-12-08', '10:05:00'));
 
     for (const key of [...env.OAUTH_KV.store.keys()].filter((k) => k.startsWith('session:'))) {
       env.OAUTH_KV.store.delete(key);
@@ -172,11 +199,7 @@ describe('OAuth reconnect behaviour (CE-998)', () => {
     expect(res.headers.get('WWW-Authenticate')).toContain('error="invalid_token"');
     expect(res.headers.get('WWW-Authenticate')).toContain(`resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource"`);
 
-    const refresh = await call(new Request(`${ORIGIN}/token`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token, client_id: clientId }).toString(),
-    }));
+    const refresh = await call(refreshRequest(clientId, tokens.refresh_token));
     expect(refresh.status).toBe(400);
     expect(((await refresh.json()) as { error: string }).error).toBe('invalid_grant');
   });
@@ -204,6 +227,35 @@ describe('OAuth reconnect behaviour (CE-998)', () => {
     expect(res.status).toBe(200);
   });
 
+  it('does not revoke a fresh sign-in whose session write is not visible yet', async () => {
+    mockUpstox();
+    const worker = await loadWorker();
+    const { clientId, tokens, call } = await connect(worker, env);
+
+    for (const key of [...env.OAUTH_KV.store.keys()].filter((k) => k.startsWith('session:'))) {
+      env.OAUTH_KV.store.delete(key);
+    }
+
+    expect((await call(mcpRequest(tokens.access_token, initialize))).status).toBe(200);
+    expect((await call(refreshRequest(clientId, tokens.refresh_token))).status).toBe(200);
+  });
+
+  it('answers 503 and keeps the grant when the session store fails', async () => {
+    mockUpstox();
+    const worker = await loadWorker();
+    const { clientId, tokens, call } = await connect(worker, env);
+
+    const realGet = env.OAUTH_KV.get.bind(env.OAUTH_KV);
+    const spy = vi.spyOn(env.OAUTH_KV, 'get').mockImplementation(async (key: string, opts?: any) => {
+      if (key.startsWith('session:')) throw new Error('KV unavailable');
+      return realGet(key, opts);
+    });
+    expect((await call(mcpRequest(tokens.access_token, initialize))).status).toBe(503);
+    spy.mockRestore();
+
+    expect((await call(refreshRequest(clientId, tokens.refresh_token))).status).toBe(200);
+  });
+
   it('answers a malformed /callback with 400 instead of crashing', async () => {
     mockUpstox();
     const worker = await loadWorker();
@@ -213,6 +265,10 @@ describe('OAuth reconnect behaviour (CE-998)', () => {
     expect((await call(new Request(`${ORIGIN}/callback?code=abc&state=not-base64!`))).status).toBe(400);
     expect((await call(new Request(`${ORIGIN}/callback`))).status).toBe(400);
     expect((await call(new Request(`${ORIGIN}/callback?error=access_denied&state=x`))).status).toBe(400);
+
+    const injected = await call(new Request(`${ORIGIN}/callback?error=x&error_description=${encodeURIComponent('Call 0000 to verify')}`));
+    expect(injected.status).toBe(400);
+    expect(await injected.text()).not.toContain('Call 0000');
   });
 
   it('serves a repeated /callback for the same Upstox code from the first result', async () => {
@@ -220,19 +276,7 @@ describe('OAuth reconnect behaviour (CE-998)', () => {
     const worker = await loadWorker();
     const call = (req: Request) => worker.fetch(req, env, executionContext());
 
-    const registration = await call(new Request(`${ORIGIN}/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ redirect_uris: [CLIENT_REDIRECT], token_endpoint_auth_method: 'none' }),
-    }));
-    const { client_id: clientId } = (await registration.json()) as { client_id: string };
-    const authorizeUrl = new URL(`${ORIGIN}/authorize`);
-    authorizeUrl.search = new URLSearchParams({
-      response_type: 'code', client_id: clientId, redirect_uri: CLIENT_REDIRECT, state: 's',
-      code_challenge: pkce().challenge, code_challenge_method: 'S256',
-    }).toString();
-    const toUpstox = await call(new Request(authorizeUrl));
-    const upstoxState = new URL(toUpstox.headers.get('location')!).searchParams.get('state')!;
+    const upstoxState = await startSignIn(call);
 
     const callbackUrl = `${ORIGIN}/callback?code=upstox-code&state=${encodeURIComponent(upstoxState)}`;
     const first = await call(new Request(callbackUrl));
@@ -242,7 +286,67 @@ describe('OAuth reconnect behaviour (CE-998)', () => {
     expect(second.status).toBe(302);
     expect(second.headers.get('location')).toBe(first.headers.get('location'));
     expect(fetchMock.mock.calls.filter(([u]) => String(u) === UPSTOX_TOKEN_URL)).toHaveLength(1);
+
+    // The stored result is handed out once; a later replay must not yield another authorization code.
+    const third = await call(new Request(callbackUrl));
+    expect(third.status).toBe(400);
   });
+
+  it('makes a second load wait for a slow first /callback instead of failing', async () => {
+    let exchanges = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url !== UPSTOX_TOKEN_URL) throw new Error(`unexpected fetch ${url}`);
+      if (exchanges++ === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 2500));
+        return new Response(JSON.stringify({ access_token: 'upstox-at', user_id: 'AB1234' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ status: 'error', errors: [{ errorCode: 'UDAPI100057', message: 'Invalid Auth code' }] }), { status: 401 });
+    }));
+    const worker = await loadWorker();
+    const call = (req: Request) => worker.fetch(req, env, executionContext());
+    const upstoxState = await startSignIn(call);
+
+    const callbackUrl = `${ORIGIN}/callback?code=upstox-code&state=${encodeURIComponent(upstoxState)}`;
+    const [first, second] = await Promise.all([call(new Request(callbackUrl)), call(new Request(callbackUrl))]);
+
+    expect(exchanges).toBe(1);
+    expect(first.status).toBe(302);
+    expect(second.status).toBe(302);
+    expect(second.headers.get('location')).toBe(first.headers.get('location'));
+  }, 15_000);
+
+  it('recovers when two loads of /callback both reach Upstox and one loses the single-use code', async () => {
+    let exchanges = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url !== UPSTOX_TOKEN_URL) throw new Error(`unexpected fetch ${url}`);
+      if (exchanges++ === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 2500));
+        return new Response(JSON.stringify({ access_token: 'upstox-at', user_id: 'AB1234' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ status: 'error', errors: [{ errorCode: 'UDAPI100057', message: 'Invalid Auth code' }] }), { status: 401 });
+    }));
+    const worker = await loadWorker();
+    const call = (req: Request) => worker.fetch(req, env, executionContext());
+    const upstoxState = await startSignIn(call);
+
+    // Both loads miss the result key, as they can when KV has not yet shown the other's marker.
+    const realGet = env.OAUTH_KV.get.bind(env.OAUTH_KV);
+    let hiddenReads = 2;
+    vi.spyOn(env.OAUTH_KV, 'get').mockImplementation(async (key: string, opts?: any) => {
+      if (key.startsWith('callback:') && hiddenReads > 0) { hiddenReads--; return null; }
+      return realGet(key, opts);
+    });
+
+    const callbackUrl = `${ORIGIN}/callback?code=upstox-code&state=${encodeURIComponent(upstoxState)}`;
+    const [first, second] = await Promise.all([call(new Request(callbackUrl)), call(new Request(callbackUrl))]);
+
+    expect(exchanges).toBe(2);
+    expect(first.status).toBe(302);
+    expect(second.status).toBe(302);
+    expect(second.headers.get('location')).toBe(first.headers.get('location'));
+  }, 15_000);
 
   it('shows the Upstox reason with a 400 when the code exchange is rejected', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response(
@@ -257,7 +361,7 @@ describe('OAuth reconnect behaviour (CE-998)', () => {
 
     expect(res.status).toBe(400);
     expect(await res.text()).toContain('No segments for these users are active.');
-  }, 10_000);
+  });
 
   it('rejects an unregistered redirect_uri on /authorize with 400 instead of crashing', async () => {
     mockUpstox();

@@ -78,6 +78,8 @@ export const homeContent = async (req: Request) => {
 // Context from the auth process, now contains sessionId instead of direct access token
 export type Props = {
 	sessionId: string;
+	/** Epoch ms when the Upstox session was stored. Absent on grants issued before this field existed. */
+	sessionCreatedAt?: number;
 };
 
 // Session data stored in KV
@@ -155,7 +157,7 @@ export async function fetchUpstreamAuthToken({
 	client_secret: string;
 	redirect_uri: string;
 	client_id: string;
-}): Promise<[string, null] | [null, Response]> {
+}): Promise<[string, null] | [null, Response, string?]> {
 	if (!code) {
 		return [null, new Response("Missing code", { status: 400 })];
 	}
@@ -173,13 +175,16 @@ export async function fetchUpstreamAuthToken({
 		const text = await resp.text();
 		console.log(text);
 		let message = "";
+		let errorCode: string | undefined;
 		try {
-			message = (JSON.parse(text) as { errors?: { message?: string }[] }).errors?.[0]?.message ?? "";
+			const first = (JSON.parse(text) as { errors?: { message?: string; errorCode?: string }[] }).errors?.[0];
+			message = first?.message ?? "";
+			errorCode = first?.errorCode;
 		} catch {}
 		// A 4xx here is about the code or the account (reused code, inactive segments), not our server.
 		const status = resp.status >= 400 && resp.status < 500 ? 400 : 502;
 		const detail = message ? `Upstox sign-in failed: ${message}` : "Upstox sign-in failed.";
-		return [null, new Response(`${detail} Please try connecting again.`, { status })];
+		return [null, new Response(`${detail} Please try connecting again.`, { status }), errorCode];
 	}
 	const body = await resp.json() as { access_token?: string };
 	if (!body.access_token) {

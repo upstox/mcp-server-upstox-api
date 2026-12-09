@@ -23,7 +23,7 @@ import {
   getIpoOrderDetailsSchema, getIpoOrderDetailsHandler
 } from "./tools";
 import UpstoxHandler from "./upstox-handler";
-import { Props, getTTLUntil330AMIST, getValidSessionData } from "./utils";
+import { Props, getTTLUntil330AMIST } from "./utils";
 import { ToolResponse } from "./types";
 
 const READ_ONLY_ANNOTATIONS = { readOnlyHint: true, openWorldHint: false, destructiveHint: false } as const;
@@ -53,7 +53,10 @@ function registerTools(server: McpServer, props: Props, env: Env) {
       // MCP clients ignore tool-result metadata; dropping the session makes the next request
       // return HTTP 401, which is what actually prompts the client to sign in again.
       if (props?.sessionId) {
-        await env.OAUTH_KV.delete(`session:${props.sessionId}`);
+        await Promise.all([
+          env.OAUTH_KV.delete(`session:${props.sessionId}`),
+          env.OAUTH_KV.put(`session-revoked:${props.sessionId}`, "1", { expirationTtl: 3600 }),
+        ]);
       }
     }
     return response;
@@ -131,6 +134,33 @@ function registerTools(server: McpServer, props: Props, env: Env) {
   });
 }
 
+// KV only guarantees a write is visible in other Cloudflare locations within about 60s, and the
+// client's first /mcp call often comes from a different location than the browser that signed in.
+const NEW_SESSION_GRACE_MS = 120_000;
+
+/**
+ * "gone" only when we are sure the Upstox session no longer exists, because that revokes the grant.
+ * A KV failure, or a miss on a session written moments ago, must not cost the user their sign-in.
+ */
+async function checkUpstoxSession(props: Props | undefined, env: Env): Promise<"ok" | "gone" | "unavailable"> {
+  if (!props?.sessionId) return "gone";
+  let stored: string | null;
+  let revoked: string | null;
+  try {
+    [stored, revoked] = await Promise.all([
+      env.OAUTH_KV.get(`session:${props.sessionId}`),
+      env.OAUTH_KV.get(`session-revoked:${props.sessionId}`),
+    ]);
+  } catch (error) {
+    console.error("[mcp] session lookup failed", error);
+    return "unavailable";
+  }
+  if (revoked) return "gone";
+  if (stored) return "ok";
+  if (props.sessionCreatedAt && Date.now() - props.sessionCreatedAt < NEW_SESSION_GRACE_MS) return "ok";
+  return "gone";
+}
+
 /**
  * The OAuth token is still valid but the Upstox session behind it is gone (expired at 03:30 IST,
  * or revoked by Upstox). Revoke the grant so the refresh token stops working too, then answer
@@ -163,7 +193,11 @@ const mcpApiHandler = {
       });
     }
 
-    if (!ctx.props?.sessionId || !(await getValidSessionData(ctx.props.sessionId, env.OAUTH_KV))) {
+    const session = await checkUpstoxSession(ctx.props, env);
+    if (session === "unavailable") {
+      return new Response("Session store unavailable, please retry.", { status: 503, headers: { "Retry-After": "2" } });
+    }
+    if (session === "gone") {
       return rejectExpiredUpstoxSession(request, env);
     }
 
