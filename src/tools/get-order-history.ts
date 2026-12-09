@@ -6,7 +6,7 @@ import {
   HEADERS,
   ERROR_MESSAGES
 } from "../constants";
-import { Props, getAccessTokenFromSession, createSessionNotFoundError, createKVNotAvailableError, createAuthenticationExpiredError } from "../utils";
+import { Props, getAccessTokenFromSession, createSessionNotFoundError, createKVNotAvailableError, createAuthenticationExpiredError, createSessionUnavailableError } from "../utils";
 
 export const getOrderHistorySchema = {
   orderId: z.string().optional().describe("Upstox order ID to fetch the status history for. Optional — omit when filtering by tag or to return today's full history."),
@@ -72,7 +72,7 @@ export const getOrderHistoryHandler: ToolHandler<{orderId?: string; tag?: string
   // Get access token from session
   const accessToken = await getAccessTokenFromSession(props.sessionId, kv);
   if (!accessToken) {
-    return createAuthenticationExpiredError();
+    return createSessionUnavailableError();
   }
   
   // Build URL with query parameters

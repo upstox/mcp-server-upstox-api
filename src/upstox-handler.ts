@@ -36,6 +36,8 @@ app.get("/authorize", async (c) => {
             } else {
                 throw err;
             }
+        } else if (message.includes("Invalid redirect URI")) {
+            return c.text(message, 400);
         } else {
             throw err;
         }
@@ -67,24 +69,124 @@ app.get("/authorize", async (c) => {
     });
 });
 
+// KV's minimum TTL. The entry only has to outlive a duplicate load of the same callback URL.
+const CALLBACK_RESULT_TTL_SECONDS = 60;
+const DUPLICATE_WAIT_MS = 10_000;
+const DUPLICATE_POLL_MS = 500;
+
+async function callbackResultKey(code: string, state: string): Promise<string> {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${code}\n${state}`));
+    const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    return `callback:${hex}`;
+}
+
+function parseState(raw: string | undefined): (AuthRequest & { clientSessionId?: string }) | null {
+    if (!raw) return null;
+    try {
+        const parsed = JSON.parse(atob(raw));
+        return parsed && typeof parsed === "object" ? parsed : null;
+    } catch {
+        return null;
+    }
+}
+
+// Upstox's answer when an auth code has already been exchanged or has expired.
+const UPSTOX_INVALID_AUTH_CODE = "UDAPI100057";
+
+const UPSTREAM_ERROR_MESSAGES: Record<string, string> = {
+    access_denied: "Upstox sign-in was cancelled.",
+};
+
+/**
+ * Waits for the request that is already handling this callback to store its redirect, then hands
+ * it out once. Returns null if that request failed or did not finish in time.
+ */
+async function awaitOtherCallback(kv: KVNamespace, resultKey: string): Promise<string | null> {
+    for (let waited = 0; waited < DUPLICATE_WAIT_MS; waited += DUPLICATE_POLL_MS) {
+        const value = await kv.get(resultKey);
+        if (value?.startsWith("done:")) {
+            await kv.put(resultKey, "used", { expirationTtl: CALLBACK_RESULT_TTL_SECONDS });
+            return value.slice("done:".length);
+        }
+        if (!value || value === "used") return null;
+        await new Promise((resolve) => setTimeout(resolve, DUPLICATE_POLL_MS));
+    }
+    return null;
+}
+
 app.get("/callback", async (c) => {
-    const stateData = JSON.parse(atob(c.req.query("state") as string));
+    const upstreamError = c.req.query("error");
+    if (upstreamError) {
+        return c.text(UPSTREAM_ERROR_MESSAGES[upstreamError] ?? "Upstox sign-in was not completed. Please try connecting again.", 400);
+    }
+
+    const rawState = c.req.query("state");
+    const stateData = parseState(rawState);
+    const code = c.req.query("code");
+    if (!rawState || !stateData || !code) {
+        return c.text("Invalid sign-in callback. Please start connecting again from your client.", 400);
+    }
     const oauthReqInfo = stateData as AuthRequest;
     const clientSessionId = stateData.clientSessionId;
-    
+
     if (!oauthReqInfo.clientId || !clientSessionId) {
 		return c.text("Invalid state or missing session ID", 400);
 	}
 
-    const [tokenDataStr, error] = await fetchUpstreamAuthToken({
+    // The browser can load this URL twice for one sign-in (a duplicate navigation or a reload).
+    // An Upstox code is single use, so the repeat gets the first request's redirect, once.
+    const kv = c.env.OAUTH_KV;
+    const resultKey = await callbackResultKey(code, rawState);
+    if (await kv.get(resultKey)) {
+        const redirect = await awaitOtherCallback(kv, resultKey);
+        if (redirect) return Response.redirect(redirect, 302);
+        return c.text("This sign-in link has already been used. Please start connecting again from your client.", 400);
+    }
+
+    const marker = `pending:${crypto.randomUUID()}`;
+    await kv.put(resultKey, marker, { expirationTtl: CALLBACK_RESULT_TTL_SECONDS });
+
+    const work = completeCallback(c.env, c.req.raw.url, code, oauthReqInfo, clientSessionId, resultKey);
+    // Finish the sign-in even if the browser abandons this request for a duplicate one.
+    c.executionCtx.waitUntil(work);
+    const outcome = await work;
+
+    if (outcome.error) {
+        // Two loads can both pass the check above and both reach Upstox. The one whose code was
+        // already used waits for the other's result; markers can overwrite each other, so it
+        // cannot tell from the marker alone whether another request is still running.
+        if (outcome.codeAlreadyUsed) {
+            const redirect = await awaitOtherCallback(kv, resultKey);
+            if (redirect) return Response.redirect(redirect, 302);
+        }
+        if ((await kv.get(resultKey)) === marker) {
+            await kv.delete(resultKey);
+        }
+        return outcome.error;
+    }
+    if (outcome.redirectTo) {
+        return Response.redirect(outcome.redirectTo, 302);
+    }
+    return c.text(`Authorization completed for session: ${clientSessionId}`, 200);
+});
+
+async function completeCallback(
+    bindings: Env & { OAUTH_PROVIDER: OAuthHelpers },
+    requestUrl: string,
+    code: string,
+    oauthReqInfo: AuthRequest,
+    clientSessionId: string,
+    resultKey: string,
+): Promise<{ redirectTo?: string; error?: Response; codeAlreadyUsed?: boolean }> {
+    const [tokenDataStr, error, upstreamErrorCode] = await fetchUpstreamAuthToken({
         client_id: env.UPSTOX_CLIENT_ID,
         client_secret: env.UPSTOX_CLIENT_SECRET,
-        code: c.req.query("code") as string,
-        redirect_uri: new URL("/callback", c.req.raw.url).href,
+        code,
+        redirect_uri: new URL("/callback", requestUrl).href,
         upstream_url: "https://api.upstox.com/v2/login/authorization/token",
     });
 
-    if (error) return error;
+    if (error) return { error, codeAlreadyUsed: upstreamErrorCode === UPSTOX_INVALID_AUTH_CODE };
 
     // Parse the token response which includes user profile data
     const userData = JSON.parse(tokenDataStr!);
@@ -99,26 +201,28 @@ app.get("/callback", async (c) => {
         clientId: oauthReqInfo.clientId
     };
 
-    await c.env.OAUTH_KV.put(
-        `session:${clientSessionId}`, 
-        JSON.stringify(sessionData), {expirationTtl: getTTLUntil330AMIST()}
-    );
-    // Complete OAuth authorization with the client's session ID
-    const { redirectTo } = await c.env.OAUTH_PROVIDER.completeAuthorization({
-        props: {
-            sessionId: clientSessionId
-        },
-        request: oauthReqInfo,
-        userId: userData.user_id || "",
-        metadata: {},
-        scope: oauthReqInfo.scope,
-    });
+    const [, , { redirectTo }] = await Promise.all([
+        bindings.OAUTH_KV.put(
+            `session:${clientSessionId}`,
+            JSON.stringify(sessionData), {expirationTtl: getTTLUntil330AMIST()}
+        ),
+        bindings.OAUTH_KV.delete(`session-revoked:${clientSessionId}`),
+        bindings.OAUTH_PROVIDER.completeAuthorization({
+            props: {
+                sessionId: clientSessionId,
+                sessionCreatedAt: sessionData.createdAt,
+            },
+            request: oauthReqInfo,
+            userId: userData.user_id || "",
+            metadata: {},
+            scope: oauthReqInfo.scope,
+        }),
+    ]);
 
     if (redirectTo) {
-        return Response.redirect(redirectTo, 302);
+        await bindings.OAUTH_KV.put(resultKey, `done:${redirectTo}`, { expirationTtl: CALLBACK_RESULT_TTL_SECONDS });
     }
-
-    return c.text(`Authorization completed for session: ${clientSessionId}`, 200);
-});
+    return { redirectTo };
+}
 
 export default app;

@@ -89,11 +89,11 @@ describe("getIpoOrdersHandler", () => {
     expect(result.metadata?.errorType).toBe("API_ERROR");
   });
 
-  it("should return an authentication error when the session has expired", async () => {
+  it("should return a retryable error without re-auth when the session cannot be read", async () => {
     const result = await getIpoOrdersHandler({}, buildExtra(null));
     expect(result.isError).toBe(true);
-    expect(result.metadata?.errorType).toBe("AUTHENTICATION_EXPIRED");
-    expect(result.metadata?.requiresReauth).toBe(true);
+    expect(result.metadata?.errorType).toBe("SESSION_UNAVAILABLE");
+    expect(result.metadata?.requiresReauth).toBeUndefined();
   });
 
   it("should successfully fetch IPO orders", async () => {

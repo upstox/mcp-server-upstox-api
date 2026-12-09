@@ -6,7 +6,7 @@ import {
   HEADERS,
   ERROR_MESSAGES
 } from "../constants";
-import { Props, getAccessTokenFromSession, createSessionNotFoundError, createKVNotAvailableError, createAuthenticationExpiredError } from "../utils";
+import { Props, getAccessTokenFromSession, createSessionNotFoundError, createKVNotAvailableError, createAuthenticationExpiredError, createSessionUnavailableError } from "../utils";
 
 export const getHoldingsSchema = {
   // No parameters needed - access token comes from session
@@ -59,7 +59,7 @@ export const getHoldingsHandler: ToolHandler<{}> = async (args: {}, extra: { [ke
   // Get access token from session
   const accessToken = await getAccessTokenFromSession(props.sessionId, kv);
   if (!accessToken) {
-    return createAuthenticationExpiredError();
+    return createSessionUnavailableError();
   }
   
   const response = await fetch(`${UPSTOX_API_BASE_URL}${UPSTOX_API_HOLDINGS_ENDPOINT}`, {

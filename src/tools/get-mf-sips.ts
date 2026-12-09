@@ -6,7 +6,7 @@ import {
   HEADERS,
   ERROR_MESSAGES
 } from "../constants";
-import { Props, getAccessTokenFromSession, createSessionNotFoundError, createKVNotAvailableError, createAuthenticationExpiredError } from "../utils";
+import { Props, getAccessTokenFromSession, createSessionNotFoundError, createKVNotAvailableError, createAuthenticationExpiredError, createSessionUnavailableError } from "../utils";
 
 export const getMfSipsSchema = {
   page_number: z.number().int().min(1).optional()
@@ -38,7 +38,7 @@ export const getMfSipsHandler: ToolHandler<GetMfSipsArgs> = async (args: GetMfSi
 
   const accessToken = await getAccessTokenFromSession(props.sessionId, kv);
   if (!accessToken) {
-    return createAuthenticationExpiredError();
+    return createSessionUnavailableError();
   }
 
   const url = new URL(`${UPSTOX_API_BASE_URL}${UPSTOX_API_MF_SIPS_ENDPOINT}`);

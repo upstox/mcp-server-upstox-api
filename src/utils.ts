@@ -78,6 +78,8 @@ export const homeContent = async (req: Request) => {
 // Context from the auth process, now contains sessionId instead of direct access token
 export type Props = {
 	sessionId: string;
+	/** Epoch ms when the Upstox session was stored. Absent on grants issued before this field existed. */
+	sessionCreatedAt?: number;
 };
 
 // Session data stored in KV
@@ -155,7 +157,7 @@ export async function fetchUpstreamAuthToken({
 	client_secret: string;
 	redirect_uri: string;
 	client_id: string;
-}): Promise<[string, null] | [null, Response]> {
+}): Promise<[string, null] | [null, Response, string?]> {
 	if (!code) {
 		return [null, new Response("Missing code", { status: 400 })];
 	}
@@ -170,8 +172,19 @@ export async function fetchUpstreamAuthToken({
 		method: "POST",
 	});
 	if (!resp.ok) {
-		console.log(await resp.text());
-		return [null, new Response("Failed to fetch access token", { status: 500 })];
+		const text = await resp.text();
+		console.log(text);
+		let message = "";
+		let errorCode: string | undefined;
+		try {
+			const first = (JSON.parse(text) as { errors?: { message?: string; errorCode?: string }[] }).errors?.[0];
+			message = first?.message ?? "";
+			errorCode = first?.errorCode;
+		} catch {}
+		// A 4xx here is about the code or the account (reused code, inactive segments), not our server.
+		const status = resp.status >= 400 && resp.status < 500 ? 400 : 502;
+		const detail = message ? `Upstox sign-in failed: ${message}` : "Upstox sign-in failed.";
+		return [null, new Response(`${detail} Please try connecting again.`, { status }), errorCode];
 	}
 	const body = await resp.json() as { access_token?: string };
 	if (!body.access_token) {
@@ -205,6 +218,24 @@ export function createAuthenticationExpiredError(): ToolResponse {
 		metadata: {
 			errorType: "AUTHENTICATION_EXPIRED",
 			requiresReauth: true
+		}
+	};
+}
+
+/**
+ * The session could not be read inside a tool: KV failed, or a just-written session is not visible
+ * here yet. Retryable, and deliberately not a re-auth signal; /mcp already rejects sessions that
+ * are really gone before any tool runs, so revoking here would only destroy valid sign-ins.
+ */
+export function createSessionUnavailableError(): ToolResponse {
+	return {
+		content: [{
+			type: "text",
+			text: "Error: Your Upstox session is not available right now. Please retry in a few seconds."
+		}],
+		isError: true,
+		metadata: {
+			errorType: "SESSION_UNAVAILABLE"
 		}
 	};
 }

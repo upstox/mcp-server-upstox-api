@@ -6,7 +6,7 @@ import {
   HEADERS,
   ERROR_MESSAGES
 } from "../constants";
-import { Props, getAccessTokenFromSession, createSessionNotFoundError, createKVNotAvailableError, createAuthenticationExpiredError } from "../utils";
+import { Props, getAccessTokenFromSession, createSessionNotFoundError, createKVNotAvailableError, createAuthenticationExpiredError, createSessionUnavailableError } from "../utils";
 
 export const getFundsMarginSchema = {
   segment: z.enum(["SEC", "COM"]).optional().describe("Segment filter: 'SEC' for equity & F&O, 'COM' for commodity. Omit to return aggregated funds for both segments.")
@@ -57,7 +57,7 @@ export const getFundsMarginHandler: ToolHandler<GetFundsMarginArgs> = async (arg
   // Get access token from session
   const accessToken = await getAccessTokenFromSession(props.sessionId, kv);
   if (!accessToken) {
-    return createAuthenticationExpiredError();
+    return createSessionUnavailableError();
   }
   
   const url = new URL(`${UPSTOX_API_BASE_URL}${UPSTOX_API_FUNDS_MARGIN_ENDPOINT}`);

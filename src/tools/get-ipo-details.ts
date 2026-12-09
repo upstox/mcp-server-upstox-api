@@ -6,7 +6,7 @@ import {
   HEADERS,
   ERROR_MESSAGES
 } from "../constants";
-import { Props, getAccessTokenFromSession, createSessionNotFoundError, createKVNotAvailableError, createAuthenticationExpiredError } from "../utils";
+import { Props, getAccessTokenFromSession, createSessionNotFoundError, createKVNotAvailableError, createAuthenticationExpiredError, createSessionUnavailableError } from "../utils";
 
 export const getIpoDetailsSchema = {
   // The IPO identifier is a slug returned by get-ipos, e.g. "autofurnish-limited-ipo".
@@ -82,7 +82,7 @@ export const getIpoDetailsHandler: ToolHandler<GetIpoDetailsArgs> = async (args:
   // Get access token from session
   const accessToken = await getAccessTokenFromSession(props.sessionId, kv);
   if (!accessToken) {
-    return createAuthenticationExpiredError();
+    return createSessionUnavailableError();
   }
 
   // The IPO id is a path segment, not a query parameter, so it is encoded

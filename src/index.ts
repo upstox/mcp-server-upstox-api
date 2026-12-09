@@ -1,4 +1,4 @@
-import { OAuthProvider } from "@cloudflare/workers-oauth-provider";
+import { OAuthProvider, type OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import type { ExportedHandlerScheduledHandler } from "@cloudflare/workers-types";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -50,6 +50,14 @@ function registerTools(server: McpServer, props: Props, env: Env) {
     const response = applyAuthErrorMetadata(name, await fn());
     if (response.isError && response.metadata?.requiresReauth) {
       console.log(`[mcp] auth error in ${name} — signalling re-auth`);
+      // MCP clients ignore tool-result metadata; dropping the session makes the next request
+      // return HTTP 401, which is what actually prompts the client to sign in again.
+      if (props?.sessionId) {
+        await Promise.all([
+          env.OAUTH_KV.delete(`session:${props.sessionId}`),
+          env.OAUTH_KV.put(`session-revoked:${props.sessionId}`, "1", { expirationTtl: 3600 }),
+        ]);
+      }
     }
     return response;
   };
@@ -126,13 +134,71 @@ function registerTools(server: McpServer, props: Props, env: Env) {
   });
 }
 
+// KV only guarantees a write is visible in other Cloudflare locations within about 60s, and the
+// client's first /mcp call often comes from a different location than the browser that signed in.
+const NEW_SESSION_GRACE_MS = 120_000;
+
+/**
+ * "gone" only when we are sure the Upstox session no longer exists, because that revokes the grant.
+ * A KV failure, or a miss on a session written moments ago, must not cost the user their sign-in.
+ */
+async function checkUpstoxSession(props: Props | undefined, env: Env): Promise<"ok" | "gone" | "unavailable"> {
+  if (!props?.sessionId) return "gone";
+  let stored: string | null;
+  let revoked: string | null;
+  try {
+    [stored, revoked] = await Promise.all([
+      env.OAUTH_KV.get(`session:${props.sessionId}`),
+      env.OAUTH_KV.get(`session-revoked:${props.sessionId}`),
+    ]);
+  } catch (error) {
+    console.error("[mcp] session lookup failed", error);
+    return "unavailable";
+  }
+  if (revoked) return "gone";
+  if (stored) return "ok";
+  if (props.sessionCreatedAt && Date.now() - props.sessionCreatedAt < NEW_SESSION_GRACE_MS) return "ok";
+  return "gone";
+}
+
+/**
+ * The OAuth token is still valid but the Upstox session behind it is gone (expired at 03:30 IST,
+ * or revoked by Upstox). Revoke the grant so the refresh token stops working too, then answer
+ * 401 so the client runs a full sign-in instead of refreshing into the same dead session.
+ */
+async function rejectExpiredUpstoxSession(request: Request, env: Env & { OAUTH_PROVIDER: OAuthHelpers }): Promise<Response> {
+  const bearer = request.headers.get("Authorization")?.slice("Bearer ".length) ?? "";
+  const [userId, grantId] = bearer.split(":");
+  if (grantId) {
+    await env.OAUTH_PROVIDER.revokeGrant(grantId, userId);
+  }
+
+  const description = "Upstox session expired. Sign in again.";
+  const resourceMetadataUrl = `${new URL(request.url).origin}/.well-known/oauth-protected-resource`;
+  return new Response(JSON.stringify({ error: "invalid_token", error_description: description }), {
+    status: 401,
+    headers: {
+      "Content-Type": "application/json",
+      "WWW-Authenticate": `Bearer realm="OAuth", resource_metadata="${resourceMetadataUrl}", error="invalid_token", error_description="${description}"`,
+    },
+  });
+}
+
 const mcpApiHandler = {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext & { props: Props }): Promise<Response> {
+  async fetch(request: Request, env: Env & { OAUTH_PROVIDER: OAuthHelpers }, ctx: ExecutionContext & { props: Props }): Promise<Response> {
     if (request.method !== "POST") {
       return new Response("Method Not Allowed", {
         status: 405,
         headers: { Allow: "POST" },
       });
+    }
+
+    const session = await checkUpstoxSession(ctx.props, env);
+    if (session === "unavailable") {
+      return new Response("Session store unavailable, please retry.", { status: 503, headers: { "Retry-After": "2" } });
+    }
+    if (session === "gone") {
+      return rejectExpiredUpstoxSession(request, env);
     }
 
     const server = new McpServer({
@@ -170,7 +236,9 @@ const oauthProvider = new OAuthProvider({
   clientRegistrationEndpoint: "/register",
   authorizeEndpoint: "/authorize",
   tokenEndpoint: "/token",
-  accessTokenTTL: getTTLUntil330AMIST()
+  // Evaluated per token, not once per isolate: Upstox access tokens die at 03:30 IST, and an
+  // isolate started just before then would otherwise issue 60-second tokens for its whole life.
+  tokenExchangeCallback: () => ({ accessTokenTTL: getTTLUntil330AMIST() }),
 });
 
 export default {
