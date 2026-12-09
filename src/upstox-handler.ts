@@ -36,6 +36,8 @@ app.get("/authorize", async (c) => {
             } else {
                 throw err;
             }
+        } else if (message.includes("Invalid redirect URI")) {
+            return c.text(message, 400);
         } else {
             throw err;
         }

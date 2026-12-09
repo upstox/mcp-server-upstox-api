@@ -1,4 +1,4 @@
-import { OAuthProvider } from "@cloudflare/workers-oauth-provider";
+import { OAuthProvider, type OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import type { ExportedHandlerScheduledHandler } from "@cloudflare/workers-types";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -23,7 +23,7 @@ import {
   getIpoOrderDetailsSchema, getIpoOrderDetailsHandler
 } from "./tools";
 import UpstoxHandler from "./upstox-handler";
-import { Props, getTTLUntil330AMIST } from "./utils";
+import { Props, getTTLUntil330AMIST, getValidSessionData } from "./utils";
 import { ToolResponse } from "./types";
 
 const READ_ONLY_ANNOTATIONS = { readOnlyHint: true, openWorldHint: false, destructiveHint: false } as const;
@@ -50,6 +50,11 @@ function registerTools(server: McpServer, props: Props, env: Env) {
     const response = applyAuthErrorMetadata(name, await fn());
     if (response.isError && response.metadata?.requiresReauth) {
       console.log(`[mcp] auth error in ${name} — signalling re-auth`);
+      // MCP clients ignore tool-result metadata; dropping the session makes the next request
+      // return HTTP 401, which is what actually prompts the client to sign in again.
+      if (props?.sessionId) {
+        await env.OAUTH_KV.delete(`session:${props.sessionId}`);
+      }
     }
     return response;
   };
@@ -126,13 +131,40 @@ function registerTools(server: McpServer, props: Props, env: Env) {
   });
 }
 
+/**
+ * The OAuth token is still valid but the Upstox session behind it is gone (expired at 03:30 IST,
+ * or revoked by Upstox). Revoke the grant so the refresh token stops working too, then answer
+ * 401 so the client runs a full sign-in instead of refreshing into the same dead session.
+ */
+async function rejectExpiredUpstoxSession(request: Request, env: Env & { OAUTH_PROVIDER: OAuthHelpers }): Promise<Response> {
+  const bearer = request.headers.get("Authorization")?.slice("Bearer ".length) ?? "";
+  const [userId, grantId] = bearer.split(":");
+  if (grantId) {
+    await env.OAUTH_PROVIDER.revokeGrant(grantId, userId);
+  }
+
+  const description = "Upstox session expired. Sign in again.";
+  const resourceMetadataUrl = `${new URL(request.url).origin}/.well-known/oauth-protected-resource`;
+  return new Response(JSON.stringify({ error: "invalid_token", error_description: description }), {
+    status: 401,
+    headers: {
+      "Content-Type": "application/json",
+      "WWW-Authenticate": `Bearer realm="OAuth", resource_metadata="${resourceMetadataUrl}", error="invalid_token", error_description="${description}"`,
+    },
+  });
+}
+
 const mcpApiHandler = {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext & { props: Props }): Promise<Response> {
+  async fetch(request: Request, env: Env & { OAUTH_PROVIDER: OAuthHelpers }, ctx: ExecutionContext & { props: Props }): Promise<Response> {
     if (request.method !== "POST") {
       return new Response("Method Not Allowed", {
         status: 405,
         headers: { Allow: "POST" },
       });
+    }
+
+    if (!ctx.props?.sessionId || !(await getValidSessionData(ctx.props.sessionId, env.OAUTH_KV))) {
+      return rejectExpiredUpstoxSession(request, env);
     }
 
     const server = new McpServer({
@@ -170,7 +202,9 @@ const oauthProvider = new OAuthProvider({
   clientRegistrationEndpoint: "/register",
   authorizeEndpoint: "/authorize",
   tokenEndpoint: "/token",
-  accessTokenTTL: getTTLUntil330AMIST()
+  // Evaluated per token, not once per isolate: Upstox access tokens die at 03:30 IST, and an
+  // isolate started just before then would otherwise issue 60-second tokens for its whole life.
+  tokenExchangeCallback: () => ({ accessTokenTTL: getTTLUntil330AMIST() }),
 });
 
 export default {

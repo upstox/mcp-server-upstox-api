@@ -1,0 +1,224 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createHash } from 'node:crypto';
+import { env as workersEnv } from 'cloudflare:workers';
+
+const ORIGIN = 'https://mcp.upstox.com';
+const CLIENT_REDIRECT = 'https://claude.ai/api/mcp/auth_callback';
+const UPSTOX_TOKEN_URL = 'https://api.upstox.com/v2/login/authorization/token';
+const UPSTOX_PROFILE_URL = 'https://api.upstox.com/v2/user/profile';
+
+class MemoryKV {
+  store = new Map<string, string>();
+  async get(key: string, opts?: { type?: string } | string) {
+    const value = this.store.get(key);
+    if (value === undefined) return null;
+    const type = typeof opts === 'string' ? opts : opts?.type;
+    return type === 'json' ? JSON.parse(value) : value;
+  }
+  async put(key: string, value: string) {
+    this.store.set(key, value);
+  }
+  async delete(key: string) {
+    this.store.delete(key);
+  }
+  async list(opts: { prefix?: string } = {}) {
+    const keys = [...this.store.keys()]
+      .filter((name) => !opts.prefix || name.startsWith(opts.prefix))
+      .sort()
+      .map((name) => ({ name }));
+    return { keys, list_complete: true, cursor: '' };
+  }
+}
+
+const executionContext = () => ({ waitUntil: () => {}, passThroughOnException: () => {}, props: {} }) as any;
+
+// IST is UTC+05:30 with no DST.
+const ist = (date: string, time: string) => new Date(`${date}T${time}+05:30`);
+
+async function loadWorker() {
+  vi.resetModules();
+  return (await import('../src/index')).default;
+}
+
+const pkce = () => {
+  const verifier = 'v'.repeat(64);
+  const challenge = createHash('sha256').update(verifier).digest('base64url');
+  return { verifier, challenge };
+};
+
+function mockUpstox(profileStatus = 200) {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url === UPSTOX_TOKEN_URL) {
+      return new Response(JSON.stringify({ access_token: 'upstox-at', user_id: 'AB1234', user_name: 'Test', email: '' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.startsWith(UPSTOX_PROFILE_URL)) {
+      return new Response(JSON.stringify({ status: 'success', data: { user_id: 'AB1234' } }), { status: profileStatus });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  return fetchMock;
+}
+
+/** Runs the full browser + client side of an MCP OAuth connect against the worker. */
+async function connect(worker: any, env: any) {
+  const call = (req: Request) => worker.fetch(req, env, executionContext());
+
+  const registration = await call(new Request(`${ORIGIN}/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      redirect_uris: [CLIENT_REDIRECT],
+      token_endpoint_auth_method: 'none',
+      grant_types: ['authorization_code', 'refresh_token'],
+      response_types: ['code'],
+    }),
+  }));
+  const { client_id: clientId } = (await registration.json()) as { client_id: string };
+
+  const { verifier, challenge } = pkce();
+  const authorizeUrl = new URL(`${ORIGIN}/authorize`);
+  authorizeUrl.search = new URLSearchParams({
+    response_type: 'code',
+    client_id: clientId,
+    redirect_uri: CLIENT_REDIRECT,
+    state: 'client-state',
+    code_challenge: challenge,
+    code_challenge_method: 'S256',
+    resource: `${ORIGIN}/mcp`,
+  }).toString();
+  const toUpstox = await call(new Request(authorizeUrl));
+  expect(toUpstox.status).toBe(302);
+  const upstoxState = new URL(toUpstox.headers.get('location')!).searchParams.get('state')!;
+
+  const back = await call(new Request(`${ORIGIN}/callback?code=upstox-code&state=${upstoxState}`));
+  expect(back.status).toBe(302);
+  const code = new URL(back.headers.get('location')!).searchParams.get('code')!;
+
+  const tokenResponse = await call(new Request(`${ORIGIN}/token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'authorization_code',
+      code,
+      client_id: clientId,
+      redirect_uri: CLIENT_REDIRECT,
+      code_verifier: verifier,
+      resource: `${ORIGIN}/mcp`,
+    }).toString(),
+  }));
+  expect(tokenResponse.status).toBe(200);
+  const tokens = (await tokenResponse.json()) as { access_token: string; refresh_token: string; expires_in: number };
+  return { clientId, tokens, call };
+}
+
+const mcpRequest = (accessToken: string, body: unknown) =>
+  new Request(`${ORIGIN}/mcp`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+    },
+    body: JSON.stringify(body),
+  });
+
+const initialize = { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } } };
+const callGetProfile = { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'get-profile', arguments: {} } };
+
+describe('OAuth reconnect behaviour (CE-998)', () => {
+  let env: { OAUTH_KV: MemoryKV; UPSTOX_CLIENT_ID: string; UPSTOX_CLIENT_SECRET: string };
+
+  beforeEach(() => {
+    env = { OAUTH_KV: new MemoryKV(), UPSTOX_CLIENT_ID: 'upstox-client', UPSTOX_CLIENT_SECRET: 'upstox-secret' };
+    Object.assign(workersEnv, env);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('issues access tokens that expire at the next 03:30 IST from issue time, not from worker start', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(ist('2026-12-08', '03:29:30'));
+    const worker = await loadWorker();
+
+    vi.setSystemTime(ist('2026-12-08', '10:00:00'));
+    mockUpstox();
+    const { tokens } = await connect(worker, env);
+
+    const expected = (ist('2026-12-09', '03:30:00').getTime() - ist('2026-12-08', '10:00:00').getTime()) / 1000;
+    expect(tokens.expires_in).toBe(expected);
+  });
+
+  it('answers /mcp with 401 invalid_token and revokes the grant once the Upstox session is gone', async () => {
+    mockUpstox();
+    const worker = await loadWorker();
+    const { clientId, tokens, call } = await connect(worker, env);
+
+    for (const key of [...env.OAUTH_KV.store.keys()].filter((k) => k.startsWith('session:'))) {
+      env.OAUTH_KV.store.delete(key);
+    }
+
+    const res = await call(mcpRequest(tokens.access_token, initialize));
+    expect(res.status).toBe(401);
+    expect(res.headers.get('WWW-Authenticate')).toContain('error="invalid_token"');
+    expect(res.headers.get('WWW-Authenticate')).toContain(`resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource"`);
+
+    const refresh = await call(new Request(`${ORIGIN}/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token, client_id: clientId }).toString(),
+    }));
+    expect(refresh.status).toBe(400);
+    expect(((await refresh.json()) as { error: string }).error).toBe('invalid_grant');
+  });
+
+  it('forces re-authentication after Upstox rejects the stored access token', async () => {
+    mockUpstox(401);
+    const worker = await loadWorker();
+    const { tokens, call } = await connect(worker, env);
+
+    const toolCall = await call(mcpRequest(tokens.access_token, callGetProfile));
+    expect(toolCall.status).toBe(200);
+    const body = (await toolCall.json()) as { result: { isError: boolean } };
+    expect(body.result.isError).toBe(true);
+
+    const next = await call(mcpRequest(tokens.access_token, initialize));
+    expect(next.status).toBe(401);
+  });
+
+  it('keeps serving /mcp while the Upstox session is valid', async () => {
+    mockUpstox();
+    const worker = await loadWorker();
+    const { tokens, call } = await connect(worker, env);
+
+    const res = await call(mcpRequest(tokens.access_token, initialize));
+    expect(res.status).toBe(200);
+  });
+
+  it('rejects an unregistered redirect_uri on /authorize with 400 instead of crashing', async () => {
+    mockUpstox();
+    const worker = await loadWorker();
+    const { clientId, call } = await connect(worker, env);
+
+    const url = new URL(`${ORIGIN}/authorize`);
+    url.search = new URLSearchParams({
+      response_type: 'code',
+      client_id: clientId,
+      redirect_uri: 'https://claude.com/api/mcp/auth_callback',
+      state: 's',
+      code_challenge: pkce().challenge,
+      code_challenge_method: 'S256',
+    }).toString();
+    const res = await call(new Request(url));
+    expect(res.status).toBe(400);
+  });
+});
