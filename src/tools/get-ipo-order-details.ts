@@ -6,7 +6,7 @@ import {
   HEADERS,
   ERROR_MESSAGES
 } from "../constants";
-import { Props, getAccessTokenFromSession, createSessionNotFoundError, createKVNotAvailableError, createAuthenticationExpiredError } from "../utils";
+import { Props, getAccessTokenFromSession, createSessionNotFoundError, createKVNotAvailableError, createAuthenticationExpiredError, createSessionUnavailableError } from "../utils";
 
 export const getIpoOrderDetailsSchema = {
   // The IPO application identifier, as returned by get-ipo-orders.
@@ -39,7 +39,7 @@ export const getIpoOrderDetailsHandler: ToolHandler<GetIpoOrderDetailsArgs> = as
   // Get access token from session
   const accessToken = await getAccessTokenFromSession(props.sessionId, kv);
   if (!accessToken) {
-    return createAuthenticationExpiredError();
+    return createSessionUnavailableError();
   }
 
   // The application id is a path segment, not a query parameter, so it is

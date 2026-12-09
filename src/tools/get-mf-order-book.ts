@@ -6,7 +6,7 @@ import {
   HEADERS,
   ERROR_MESSAGES
 } from "../constants";
-import { Props, getAccessTokenFromSession, createSessionNotFoundError, createKVNotAvailableError, createAuthenticationExpiredError } from "../utils";
+import { Props, getAccessTokenFromSession, createSessionNotFoundError, createKVNotAvailableError, createAuthenticationExpiredError, createSessionUnavailableError } from "../utils";
 
 export const getMfOrderBookSchema = {
   status: z.enum(["ALL", "ARCHIVED", "NEW", "PENDING", "OPEN", "INPROCESS", "COMPLETED"]).optional()
@@ -42,7 +42,7 @@ export const getMfOrderBookHandler: ToolHandler<GetMfOrderBookArgs> = async (arg
 
   const accessToken = await getAccessTokenFromSession(props.sessionId, kv);
   if (!accessToken) {
-    return createAuthenticationExpiredError();
+    return createSessionUnavailableError();
   }
 
   const url = new URL(`${UPSTOX_API_BASE_URL}${UPSTOX_API_MF_ORDER_BOOK_ENDPOINT}`);

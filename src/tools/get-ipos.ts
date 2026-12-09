@@ -6,7 +6,7 @@ import {
   HEADERS,
   ERROR_MESSAGES
 } from "../constants";
-import { Props, getAccessTokenFromSession, createSessionNotFoundError, createKVNotAvailableError, createAuthenticationExpiredError } from "../utils";
+import { Props, getAccessTokenFromSession, createSessionNotFoundError, createKVNotAvailableError, createAuthenticationExpiredError, createSessionUnavailableError } from "../utils";
 
 export const getIposSchema = {
   status: z.enum(["open", "closed", "listed", "upcoming"]).optional()
@@ -63,7 +63,7 @@ export const getIposHandler: ToolHandler<GetIposArgs> = async (args: GetIposArgs
   // Get access token from session
   const accessToken = await getAccessTokenFromSession(props.sessionId, kv);
   if (!accessToken) {
-    return createAuthenticationExpiredError();
+    return createSessionUnavailableError();
   }
 
   // Build URL with query parameters. Upstox applies its own defaults

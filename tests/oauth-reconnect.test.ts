@@ -256,6 +256,46 @@ describe('OAuth reconnect behaviour (CE-998)', () => {
     expect((await call(refreshRequest(clientId, tokens.refresh_token))).status).toBe(200);
   });
 
+  it('does not revoke a fresh sign-in when a tool call cannot see the session yet', async () => {
+    mockUpstox();
+    const worker = await loadWorker();
+    const { clientId, tokens, call } = await connect(worker, env);
+
+    for (const key of [...env.OAUTH_KV.store.keys()].filter((k) => k.startsWith('session:'))) {
+      env.OAUTH_KV.store.delete(key);
+    }
+
+    const toolCall = await call(mcpRequest(tokens.access_token, callGetProfile));
+    expect(toolCall.status).toBe(200);
+    expect(((await toolCall.json()) as { result: { isError: boolean } }).result.isError).toBe(true);
+    expect([...env.OAUTH_KV.store.keys()].some((k) => k.startsWith('session-revoked:'))).toBe(false);
+
+    expect((await call(mcpRequest(tokens.access_token, initialize))).status).toBe(200);
+    expect((await call(refreshRequest(clientId, tokens.refresh_token))).status).toBe(200);
+  });
+
+  it('does not revoke the sign-in when a tool call hits a session store error', async () => {
+    mockUpstox();
+    const worker = await loadWorker();
+    const { clientId, tokens, call } = await connect(worker, env);
+
+    const realGet = env.OAUTH_KV.get.bind(env.OAUTH_KV);
+    let sessionReads = 0;
+    const spy = vi.spyOn(env.OAUTH_KV, 'get').mockImplementation(async (key: string, opts?: any) => {
+      // Let the /mcp entry check through, then fail the tool's own lookup.
+      if (key.startsWith('session:') && sessionReads++ >= 1) throw new Error('KV unavailable');
+      return realGet(key, opts);
+    });
+    const toolCall = await call(mcpRequest(tokens.access_token, callGetProfile));
+    spy.mockRestore();
+
+    expect(((await toolCall.json()) as { result: { isError: boolean } }).result.isError).toBe(true);
+    expect(env.OAUTH_KV.store.has([...env.OAUTH_KV.store.keys()].find((k) => k.startsWith('session:'))!)).toBe(true);
+    expect([...env.OAUTH_KV.store.keys()].some((k) => k.startsWith('session-revoked:'))).toBe(false);
+    expect((await call(mcpRequest(tokens.access_token, initialize))).status).toBe(200);
+    expect((await call(refreshRequest(clientId, tokens.refresh_token))).status).toBe(200);
+  });
+
   it('answers a malformed /callback with 400 instead of crashing', async () => {
     mockUpstox();
     const worker = await loadWorker();

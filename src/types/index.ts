@@ -26,7 +26,7 @@ export interface ToolResponse {
     [key: string]: unknown;
   };
   metadata?: {
-    errorType?: "AUTHENTICATION_EXPIRED" | "AUTHENTICATION_INVALID" | "API_ERROR";
+    errorType?: "AUTHENTICATION_EXPIRED" | "AUTHENTICATION_INVALID" | "SESSION_UNAVAILABLE" | "API_ERROR";
     requiresReauth?: boolean;
     [key: string]: any;
   };

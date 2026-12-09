@@ -222,6 +222,24 @@ export function createAuthenticationExpiredError(): ToolResponse {
 	};
 }
 
+/**
+ * The session could not be read inside a tool: KV failed, or a just-written session is not visible
+ * here yet. Retryable, and deliberately not a re-auth signal; /mcp already rejects sessions that
+ * are really gone before any tool runs, so revoking here would only destroy valid sign-ins.
+ */
+export function createSessionUnavailableError(): ToolResponse {
+	return {
+		content: [{
+			type: "text",
+			text: "Error: Your Upstox session is not available right now. Please retry in a few seconds."
+		}],
+		isError: true,
+		metadata: {
+			errorType: "SESSION_UNAVAILABLE"
+		}
+	};
+}
+
 export function createKVNotAvailableError(): ToolResponse {
 	return {
 		content: [{

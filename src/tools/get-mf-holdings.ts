@@ -6,7 +6,7 @@ import {
   HEADERS,
   ERROR_MESSAGES
 } from "../constants";
-import { Props, getAccessTokenFromSession, createSessionNotFoundError, createKVNotAvailableError, createAuthenticationExpiredError } from "../utils";
+import { Props, getAccessTokenFromSession, createSessionNotFoundError, createKVNotAvailableError, createAuthenticationExpiredError, createSessionUnavailableError } from "../utils";
 
 export const getMfHoldingsSchema = {};
 
@@ -33,7 +33,7 @@ export const getMfHoldingsHandler: ToolHandler<{}> = async (args: {}, extra: { [
 
   const accessToken = await getAccessTokenFromSession(props.sessionId, kv);
   if (!accessToken) {
-    return createAuthenticationExpiredError();
+    return createSessionUnavailableError();
   }
 
   const response = await fetch(`${UPSTOX_API_BASE_URL}${UPSTOX_API_MF_HOLDINGS_ENDPOINT}`, {
